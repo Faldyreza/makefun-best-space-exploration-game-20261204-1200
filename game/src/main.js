@@ -267,6 +267,8 @@ function updateHud(state) {
   const inGame = state.screen === 'playing';
   $('touch-buttons').style.display = inGame ? 'flex' : 'none';
   $('controls-hint').style.display = inGame ? 'block' : 'none';
+  // Objektif disembunyikan di menu (kartu judul menutupinya).
+  $('objective').style.display = state.screen === 'menu' ? 'none' : 'block';
 
   // Panel log: 6 baris terakhir.
   const lines = lastLogEntries(state.log, 6)
