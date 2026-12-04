@@ -118,6 +118,7 @@ function endMission(state, won, reason) {
   state.endReason = reason;
   state.score = computeScore(state);
   setThrustHum(state.audio, false);
+  updateObjective(state);
   const total = state.universe.explorableSites().length;
   const done = state.universe.explorableSites().filter((s) => s.visited).length;
   $('end-title').textContent = won ? 'MISI SELESAI — SEKTOR TERPETAKAN' : 'MISI GAGAL';
@@ -176,6 +177,7 @@ function stageShot(state, shot) {
     addLog(state.log, 'Mining: Helium-3 24u dimuat ke kargo.', 'mining');
     addLog(state.log, 'Nav: set target ke planet berikutnya, hemat fuel via slingshot.', 'info');
     fireScan(state.scanner, state.ship, state.universe, state.now, false, null);
+    state.scanner.cooldownUntil = 0; // boleh scan ulang (untuk foto pulse)
     state.navTarget = { x: second ? second.x : target.x, y: second ? second.y : target.y };
     updateObjective(state);
     return;
@@ -260,6 +262,11 @@ function updateHud(state) {
   $('res-ice').textContent = `${state.cargo.ice}u`;
   $('res-art').textContent = `${state.cargo.artifact}`;
   $('score').textContent = `${computeScore(state)}`;
+
+  // Tombol aksi + hint kontrol hanya relevan saat bermain.
+  const inGame = state.screen === 'playing';
+  $('touch-buttons').style.display = inGame ? 'flex' : 'none';
+  $('controls-hint').style.display = inGame ? 'block' : 'none';
 
   // Panel log: 6 baris terakhir.
   const lines = lastLogEntries(state.log, 6)
@@ -381,6 +388,9 @@ function main() {
     setFuel: (v) => { state.ship.fuel = v; },
     setHull: (v) => { state.ship.hull = v; },
     teleport: (x, y) => { state.ship.x = x; state.ship.y = y; state.ship.vx = 0; state.ship.vy = 0; },
+    scan: () => fireScan(state.scanner, state.ship, state.universe, state.now, false, (site, d) => {
+      addLog(state.log, `Scan: ${site.name} — ${site.kind}, ${scanEstimate(site, d)}.`, 'scan');
+    }),
   };
 
   if (shot) stageShot(state, shot);
@@ -394,6 +404,11 @@ function main() {
 
     const input = state.input;
 
+    // Jeda bisa di-toggle dari playing DAN dari paused (tombol P / Esc).
+    if (input.pausePressed && (state.screen === 'playing' || state.screen === 'paused')) {
+      togglePause(state);
+    }
+
     if (state.screen === 'menu') {
       // Kamera melayang pelan di atas sektor sebagai latar judul.
       state.camera.x = Math.cos(state.now * 0.05) * 900;
@@ -402,9 +417,8 @@ function main() {
     }
 
     if (state.screen === 'playing' || state.screen === 'map') {
-      // Toggle peta / pause.
+      // Toggle peta (M). Jeda (P) sudah ditangani di atas.
       if (input.mapPressed) toggleMap(state);
-      if (input.pausePressed) togglePause(state);
 
       if (state.screen === 'playing') {
         state.log.elapsed += dt;

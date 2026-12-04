@@ -43,6 +43,12 @@ const caps: DossierCaps = {
 try {
   const dossier = buildDossier(out, caps);
   writeFileSync(join(out, 'dossier.json'), dossier);
+  // Penjaga: folder /output harus tetap ada setelah run (grader menolak
+  // entry yang programnya menghapus folder outputnya sendiri).
+  if (!outputExists()) {
+    console.error('main.ts: /output hilang setelah build — batal');
+    process.exitCode = 1;
+  }
   const gameFiles = countFiles(join(out, 'game'));
   const shots = existsSync(join(out, 'screenshots')) ? readdirSync(join(out, 'screenshots')).length : 0;
   console.log(`ARUNIKA: wrote ${out}/dossier.json (${dossier.length} bytes), game/ ${gameFiles} files, screenshots/ ${shots} images`);
