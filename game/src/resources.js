@@ -26,7 +26,10 @@ export function mineStep(game, dt) {
   const inRange = d <= site.r + CFG.mineRange;
   const still = speed < 25;
   if (!inRange || !still || !game.input.mine) {
-    game.mine.progress = 0;
+    // Gangguan (bergerak / keluar jangkauan / lepas E) membuat progress
+    // MELURUH, bukan langsung nol — kapal tetap harus diam, tapi satu
+    // sentakan gravitasi tidak menghapus 3 detik kerja.
+    game.mine.progress = Math.max(0, game.mine.progress - dt * 1.5);
     return 'idle';
   }
   game.mine.progress += dt / CFG.mineTime;
