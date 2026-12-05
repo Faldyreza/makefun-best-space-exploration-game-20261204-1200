@@ -1,151 +1,113 @@
-// ARUNIKA — fisika kapal KSV Arunika: thrust memberi akselerasi, kapal
-// meluncur dengan inersia (drift), gravitasi planet membelokkan lintasan
-// (slingshot), tabrakan mengurangi hull. Fuel hanya terbakar saat thrust.
-import { CONFIG } from './config.js';
+// ARUNIKA v2 — fisika kapal survei KSV Arunika.
+// Thrust memberi akselerasi (kapal meluncur karena inersia), rem melawan
+// kecepatan, gravitasi planet membelokkan lintasan (slingshot hemat fuel).
+import { CFG } from './config.js';
+import { asteroidPos } from './universe.js';
 
-export function createShip(home) {
+export function makeShip(home) {
   return {
-    x: home.x + 140,
-    y: home.y + 60,
-    vx: 0,
-    vy: 0,
-    angle: -Math.PI / 4, // menghadap keluar dari stasiun
-    fuel: CONFIG.fuelStart,
-    hull: CONFIG.hullStart,
+    x: home.x + 260, y: home.y + 120, vx: 0, vy: 0,
+    angle: -Math.PI / 4, fuel: CFG.fuelMax, hull: CFG.hullMax,
     thrusting: false,
-    braking: false,
-    invulnUntil: 0,
-    mining: null, // { site, progress } saat menambang
-    docked: false,
   };
 }
 
-// Satu langkah fisika (dt dalam detik). Mengembalikan event fisika yang
-// terjadi di langkah ini (tabrakan asteroid / panas bintang / fuel habis).
-export function stepShip(ship, input, universe, dt, now) {
-  const events = [];
+// Satu langkah fisika. input: {tx, ty} arah thrust ternormalisasi (0 bila
+// tidak ada), brake boolean. Kembalikan kejadian: tabrakan dsb.
+export function stepShip(ship, input, sector, dt, t, events) {
+  const { star, home, sites, asteroids } = sector;
   ship.thrusting = false;
-  ship.braking = false;
-
-  // Mining menahan kapal diam: tidak bisa thrust sambil menambang.
-  const mining = ship.mining !== null;
-
-  if (!mining) {
-    let ax = 0;
-    let ay = 0;
-    if (input.up) { ay -= 1; ship.thrusting = true; }
-    if (input.down) { ay += 1; ship.thrusting = true; }
-    if (input.left) { ax -= 1; ship.thrusting = true; }
-    if (input.right) { ax += 1; ship.thrusting = true; }
-    const len = Math.hypot(ax, ay);
-    if (len > 0) {
-      ax = (ax / len) * CONFIG.thrustAccel;
-      ay = (ay / len) * CONFIG.thrustAccel;
-      ship.angle = Math.atan2(ay, ax);
-      if (ship.fuel > 0) {
-        ship.vx += ax * dt;
-        ship.vy += ay * dt;
-        ship.fuel = Math.max(0, ship.fuel - CONFIG.fuelBurnPerSecond * dt);
-      }
-    }
-    if (input.brake) {
-      ship.braking = true;
-      const damp = Math.exp(-CONFIG.brakeDamping * dt);
-      ship.vx *= damp;
-      ship.vy *= damp;
+  if (ship.fuel > 0 && (input.tx !== 0 || input.ty !== 0)) {
+    const len = Math.hypot(input.tx, input.ty) || 1;
+    ship.vx += (input.tx / len) * CFG.thrust * dt;
+    ship.vy += (input.ty / len) * CFG.thrust * dt;
+    ship.fuel = Math.max(0, ship.fuel - CFG.thrustDrain * dt);
+    ship.thrusting = true;
+  }
+  if (input.brake) {
+    const sp = Math.hypot(ship.vx, ship.vy);
+    if (sp > 1) {
+      const k = Math.max(0, 1 - (CFG.brake * dt) / sp);
+      ship.vx *= k;
+      ship.vy *= k;
     }
   }
-
-  // Gravitasi tiap planet/bulan: tarik kapal, makin kuat makin dekat.
-  for (const site of universe.sites) {
-    if (site.kind === 'station' || site.kind === 'derelict') continue;
-    const dx = site.x - ship.x;
-    const dy = site.y - ship.y;
-    const r2 = dx * dx + dy * dy;
-    const r = Math.sqrt(r2) || 1;
-    if (r < site.radius + 26) continue; // sudah mendarat/orbit: jangan tarik ke dalam
-    let pull = CONFIG.gravityStrength / Math.max(r2, 9000);
-    pull = Math.min(pull, CONFIG.gravityMaxPull);
-    ship.vx += (dx / r) * pull * dt;
-    ship.vy += (dy / r) * pull * dt;
+  // Gravitasi planet: tarikan lemah dalam radius pengaruh 6x jari-jari.
+  for (const s of sites) {
+    if (s.kind === 'anomali' || s.kind === 'derelict') continue;
+    const dx = s.x - ship.x;
+    const dy = s.y - ship.y;
+    const d = Math.hypot(dx, dy);
+    const inf = s.r * 6;
+    if (d > s.r + 10 && d < inf) {
+      const pull = 26000 / (d * d) * 900;
+      ship.vx += (dx / d) * pull * dt;
+      ship.vy += (dy / d) * pull * dt;
+    }
   }
-
-  // Redaman pasif yang sangat ringan: drift terasa, tapi kapal tidak
-  // meluncur selamanya.
-  const damp = Math.exp(-CONFIG.driftDamping * dt);
-  ship.vx *= damp;
-  ship.vy *= damp;
-
-  // Batasi kecepatan maksimum.
-  const speed = Math.hypot(ship.vx, ship.vy);
-  if (speed > CONFIG.maxSpeed) {
-    ship.vx = (ship.vx / speed) * CONFIG.maxSpeed;
-    ship.vy = (ship.vy / speed) * CONFIG.maxSpeed;
+  // Batas lunak kecepatan.
+  const sp = Math.hypot(ship.vx, ship.vy);
+  if (sp > CFG.maxSpeed) {
+    ship.vx = (ship.vx / sp) * CFG.maxSpeed;
+    ship.vy = (ship.vy / sp) * CFG.maxSpeed;
   }
-
   ship.x += ship.vx * dt;
   ship.y += ship.vy * dt;
-
-  // Batas sektor: pantul lembut di tepi peta.
-  const half = CONFIG.worldSize / 2;
-  if (ship.x < -half) { ship.x = -half; ship.vx = Math.abs(ship.vx) * 0.5; }
-  if (ship.x > half) { ship.x = half; ship.vx = -Math.abs(ship.vx) * 0.5; }
-  if (ship.y < -half) { ship.y = -half; ship.vy = Math.abs(ship.vy) * 0.5; }
-  if (ship.y > half) { ship.y = half; ship.vy = -Math.abs(ship.vy) * 0.5; }
+  // Dinding sektor: pantul lembut.
+  const m = 200;
+  if (ship.x < m) { ship.x = m; ship.vx = Math.abs(ship.vx) * 0.5; }
+  if (ship.x > CFG.world - m) { ship.x = CFG.world - m; ship.vx = -Math.abs(ship.vx) * 0.5; }
+  if (ship.y < m) { ship.y = m; ship.vy = Math.abs(ship.vy) * 0.5; }
+  if (ship.y > CFG.world - m) { ship.y = CFG.world - m; ship.vy = -Math.abs(ship.vy) * 0.5; }
+  // Arah hidung mengikuti kecepatan (visual).
+  if (sp > 20) ship.angle = Math.atan2(ship.vy, ship.vx);
 
   // Panas bintang: terlalu dekat = hull terbakar.
-  const starDist = Math.hypot(ship.x - universe.star.x, ship.y - universe.star.y);
-  if (starDist < CONFIG.starDangerRadius) {
-    ship.hull = Math.max(0, ship.hull - CONFIG.starHeatHullDrain * dt);
-    events.push({ type: 'starHeat' });
+  const ds = Math.hypot(ship.x - star.x, ship.y - star.y);
+  if (ds < star.heatR) {
+    ship.hull = Math.max(0, ship.hull - 6 * dt);
+    if (events) events.push({ type: 'heat', t });
   }
-
-  // Tabrakan asteroid: hanya bila tidak sedang invulnerable.
-  if (now >= ship.invulnUntil) {
-    for (const rock of universe.asteroids) {
-      const rx = universe.star.x + Math.cos(rock.angle) * rock.dist;
-      const ry = universe.star.y + Math.sin(rock.angle) * rock.dist;
-      const dx = ship.x - rx;
-      const dy = ship.y - ry;
-      const rr = rock.radius + CONFIG.shipRadius;
-      if (dx * dx + dy * dy < rr * rr) {
-        ship.hull = Math.max(0, ship.hull - CONFIG.asteroidDamage);
-        ship.invulnUntil = now + CONFIG.asteroidInvulnSeconds;
-        // Pantul menjauh dari batu.
-        const d = Math.hypot(dx, dy) || 1;
-        ship.vx = (dx / d) * 260;
-        ship.vy = (dy / d) * 260;
-        events.push({ type: 'asteroidHit', damage: CONFIG.asteroidDamage });
-        break;
+  // Tabrakan planet: pantul + kerusakan bila cepat.
+  for (const s of [...sites, home]) {
+    const dx = ship.x - s.x;
+    const dy = ship.y - s.y;
+    const d = Math.hypot(dx, dy);
+    const min = s.r + CFG.shipRadius;
+    if (d < min && d > 0.01) {
+      const nx = dx / d;
+      const ny = dy / d;
+      const vn = ship.vx * nx + ship.vy * ny;
+      if (vn < 0) {
+        ship.vx -= 1.6 * vn * nx;
+        ship.vy -= 1.6 * vn * ny;
+        const impact = -vn;
+        if (impact > 60) {
+          ship.hull = Math.max(0, ship.hull - (impact - 60) * 0.08);
+          if (events) events.push({ type: 'bump', t, site: s.name || 'Stasiun' });
+        }
       }
+      ship.x = s.x + nx * min;
+      ship.y = s.y + ny * min;
     }
   }
-
-  // Fuel habis di antariksa dalam: hull perlahan rusak (darurat).
+  // Tabrakan asteroid.
+  for (const a of asteroids) {
+    const p = asteroidPos(a, star, t);
+    const d = Math.hypot(ship.x - p.x, ship.y - p.y);
+    if (d < a.r + CFG.shipRadius) {
+      ship.hull = Math.max(0, ship.hull - 9);
+      ship.vx += (ship.x - p.x) / (d || 1) * 120;
+      ship.vy += (ship.y - p.y) / (d || 1) * 120;
+      if (events) events.push({ type: 'asteroid', t });
+      break;
+    }
+  }
+  // Fuel habis di antariksa dalam: hull perlahan rusak (misi memburuk).
   if (ship.fuel <= 0) {
-    const nearSite = universe.allSites().some(
-      (s) => Math.hypot(ship.x - s.x, ship.y - s.y) < s.radius + 200,
-    );
-    if (!nearSite) {
-      ship.hull = Math.max(0, ship.hull - CONFIG.fuelEmptyHullDrain * dt);
-      events.push({ type: 'fuelEmpty' });
+    const dh = Math.hypot(ship.x - home.x, ship.y - home.y);
+    if (dh > CFG.tradeRange) {
+      ship.hull = Math.max(0, ship.hull - CFG.fuelOutDps * dt);
     }
   }
-
-  return events;
-}
-
-// Apakah kapal cukup dekat dengan sebuah situs untuk berinteraksi?
-export function nearestSiteInRange(ship, universe, range) {
-  let best = null;
-  let bestDist = Infinity;
-  for (const site of universe.allSites()) {
-    if (site.hidden && !site.revealed) continue;
-    const d = Math.hypot(ship.x - site.x, ship.y - site.y) - site.radius;
-    if (d < range && d < bestDist) {
-      best = site;
-      bestDist = d;
-    }
-  }
-  return best;
 }

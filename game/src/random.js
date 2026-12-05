@@ -1,9 +1,18 @@
-// ARUNIKA — RNG ber-seed (mulberry32). Satu seed = satu sektor yang sama,
-// jadi screenshot `?seed=1` selalu menampilkan tata surya yang sama dan
-// playtest bisa diulang persis.
-export function makeRng(seed) {
+// ARUNIKA v2 — RNG seed deterministik (mulberry32).
+// Satu seed string menghasilkan sektor yang sama setiap run, supaya
+// screenshot staging (?seed=) dan playtest bot bisa diulang persis.
+export function hashSeed(str) {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+export function mulberry32(seed) {
   let a = seed >>> 0;
-  return function next() {
+  return function () {
     a |= 0;
     a = (a + 0x6d2b79f5) | 0;
     let t = Math.imul(a ^ (a >>> 15), 1 | a);
@@ -12,25 +21,13 @@ export function makeRng(seed) {
   };
 }
 
-// Bilangan bulat acak dalam [min, max] dari rng.
-export function randInt(rng, min, max) {
-  return min + Math.floor(rng() * (max - min + 1));
-}
-
-// Nilai acak dalam [min, max) dari rng.
-export function randRange(rng, min, max) {
-  return min + rng() * (max - min);
-}
-
-// Satu elemen acak dari array.
-export function pick(rng, arr) {
-  return arr[Math.floor(rng() * arr.length)];
-}
-
-// Seed dari URL (?seed=...) atau acak tiap run.
-export function seedFromUrl() {
-  const params = new URLSearchParams(window.location.search);
-  const raw = params.get('seed');
-  if (raw !== null && /^-?\d+$/.test(raw)) return Number(raw) >>> 0;
-  return (Math.random() * 0xffffffff) >>> 0;
+// RNG kecil dengan helper yang dipakai universe.js.
+export function makeRng(seedStr) {
+  const rand = mulberry32(hashSeed(seedStr));
+  return {
+    next: rand,
+    range: (lo, hi) => lo + rand() * (hi - lo),
+    int: (lo, hi) => Math.floor(lo + rand() * (hi - lo + 1)),
+    pick: (arr) => arr[Math.floor(rand() * arr.length)],
+  };
 }

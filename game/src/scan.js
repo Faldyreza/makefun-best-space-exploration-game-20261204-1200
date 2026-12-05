@@ -1,70 +1,71 @@
-// ARUNIKA — pulse scan: menembakkan gelombang yang menyingkap situs dalam
-// radius, menampilkan jenis + jarak + perkiraan resource, dan mengisi peta.
-// Scan dalam (tahan Q) jangkauannya dua kali lipat dengan biaya fuel lebih.
-// Scan adalah jawaban: gelombang visual + bunyi + situs baru di log.
-import { CONFIG } from './config.js';
+// ARUNIKA v2 — pulse scan + peta.
+// Scan menyingkap situs dalam radius: jenis, jarak, dan perkiraan resource.
+// Deep scan (Shift+Q) jangkauannya lebih jauh tapi lebih boros fuel.
+// Situs yang belum ter-scan tetap tersembunyi di peta — kompas hanya memberi
+// arah samar ke sinyal terdekat, supaya eksplorasi tetap jadi keputusan.
+import { CFG } from './config.js';
 
-export function createScanner() {
-  return {
-    pulses: [], // { x, y, radius, maxRadius, bornAt }
-    cooldownUntil: 0,
-    lastScanAt: -Infinity,
-  };
+export function makeScan() {
+  return { pulse: null, deepPulse: null };
 }
 
-// Tembakkan scan dari posisi kapal. Mengembalikan daftar situs yang baru
-// terungkap (kosong bila cooldown / fuel tidak cukup).
-export function fireScan(scanner, ship, universe, now, deep, onReveal) {
-  if (now < scanner.cooldownUntil) return [];
-  const cost = deep ? CONFIG.deepScanFuelCost : CONFIG.scanFuelCost;
-  if (ship.fuel < cost) return [];
+// Jalankan scan. Kembalikan daftar situs yang baru tersingkap.
+export function doScan(game, deep) {
+  const ship = game.ship;
+  const cost = deep ? CFG.deepScanCost : CFG.scanCost;
+  if (ship.fuel < cost) return { ok: false, reason: 'fuel' };
   ship.fuel = Math.max(0, ship.fuel - cost);
-  scanner.cooldownUntil = now + CONFIG.scanCooldownSeconds;
-  scanner.lastScanAt = now;
-
-  const maxRadius = (deep ? CONFIG.scanRadius * 2 : CONFIG.scanRadius);
-  scanner.pulses.push({ x: ship.x, y: ship.y, radius: 0, maxRadius, bornAt: now });
-
-  const newly = [];
-  for (const site of universe.allSites()) {
-    if (site.id === 'home') continue;
-    if (site.hidden && !site.revealed) continue; // anomali tersembunyi: scan biasa tak menemukannya
-    const d = Math.hypot(ship.x - site.x, ship.y - site.y);
-    if (d <= maxRadius && !site.revealed) {
-      site.revealed = true;
-      site.discovered = true;
-      newly.push(site);
-      if (onReveal) onReveal(site, d);
+  const radius = deep ? CFG.deepScanRadius : CFG.scanRadius;
+  const found = [];
+  for (const s of game.sector.sites) {
+    if (s.known) continue;
+    const d = Math.hypot(s.x - ship.x, s.y - ship.y);
+    if (d <= radius) {
+      s.known = true;
+      s.knownDist = Math.round(d);
+      found.push(s);
     }
   }
-  return newly;
+  const pulse = { x: ship.x, y: ship.y, r: 30, maxR: radius, a: 1 };
+  if (deep) game.scan.deepPulse = pulse;
+  else game.scan.pulse = pulse;
+  game.audio.blip(deep);
+  return { ok: true, found, deep };
 }
 
-// Majukan animasi pulse; pulse yang sudah penuh dihapus.
-export function stepScanner(scanner, now) {
-  const speed = 900; // unit/detik gelombang mengembang
-  scanner.pulses = scanner.pulses.filter((p) => {
-    p.radius = Math.min(p.maxRadius, (now - p.bornAt) * speed);
-    return p.radius < p.maxRadius;
-  });
+export function updateScan(game, dt) {
+  for (const key of ['pulse', 'deepPulse']) {
+    const p = game.scan[key];
+    if (!p) continue;
+    p.r += 900 * dt;
+    p.a = Math.max(0, 1 - p.r / p.maxR);
+    if (p.r >= p.maxR) game.scan[key] = null;
+  }
 }
 
-// Situs yang sudah terungkap, diurutkan dari yang terdekat — untuk panel
-// "target aktif" dan kompas.
-export function revealedSitesSorted(ship, universe) {
-  return universe
-    .allSites()
-    .filter((s) => s.revealed && s.id !== 'home')
-    .map((s) => ({ site: s, dist: Math.hypot(ship.x - s.x, ship.y - s.y) }))
-    .sort((a, b) => a.dist - b.dist);
+// Situs terdekat yang sudah dikenal tapi belum dipetakan.
+export function nearestKnownUnmapped(game) {
+  const ship = game.ship;
+  let best = null;
+  let bestD = Infinity;
+  for (const s of game.sector.sites) {
+    if (!s.known || s.mapped) continue;
+    const d = Math.hypot(s.x - ship.x, s.y - ship.y);
+    if (d < bestD) { bestD = d; best = s; }
+  }
+  return best ? { site: best, dist: bestD } : null;
 }
 
-// Perkiraan resource yang ditampilkan scan: makin dekat makin akurat.
-export function scanEstimate(site, dist) {
-  if (!site.deposit) return '—';
-  const accurate = dist < 350;
-  if (accurate) return `${site.deposit}u ${CONFIG.resourceNames[site.resource]}`;
-  const lo = Math.max(1, Math.round(site.deposit * 0.6));
-  const hi = Math.round(site.deposit * 1.4);
-  return `~${lo}–${hi}u ${CONFIG.resourceNames[site.resource]}`;
+// Arah samar ke situs terdekat yang BELUM dikenal (kompas "???").
+export function nearestUnknownBearing(game) {
+  const ship = game.ship;
+  let best = null;
+  let bestD = Infinity;
+  for (const s of game.sector.sites) {
+    if (s.known) continue;
+    const d = Math.hypot(s.x - ship.x, s.y - ship.y);
+    if (d < bestD) { bestD = d; best = s; }
+  }
+  if (!best) return null;
+  return { angle: Math.atan2(best.y - ship.y, best.x - ship.x), dist: bestD };
 }

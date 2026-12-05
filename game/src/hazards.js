@@ -1,62 +1,58 @@
-// ARUNIKA — bahaya sektor: badai matahari berkala (peringatan 10 detik,
-// lalu radiasi merusak hull di luar bayangan planet) dan sabuk asteroid
-// yang terus mengorbit bintang pusat.
-import { CONFIG } from './config.js';
+// ARUNIKA v2 — bahaya: badai matahari + bayangan planet.
+// Siklus: idle -> warning (10 dtk, banner + alarm) -> radiasi (12 dtk,
+// hull -1,2/dtk di luar bayangan) -> idle. Bayangan = dekat planet mana
+// pun (1,6x jari-jari) atau dekat stasiun induk. ?stormAt= mengatur badai
+// pertama (playtest); ?shot=play memaksa badai aktif untuk screenshot.
+import { CFG } from './config.js';
 
-export function createHazards() {
+export function makeStorm(firstAt) {
   return {
-    nextStormAt: CONFIG.stormFirstAtSeconds,
-    stormWarnAt: null,
-    stormUntil: null,
-    stormActive: false,
+    nextAt: firstAt ?? CFG.stormFirst,
+    phase: 'idle',      // idle | warn | active
+    phaseT: 0,
+    count: 0,
   };
 }
 
-// Majukan jam bahaya. Mengembalikan event yang terjadi di langkah ini:
-// 'stormWarn' (peringatan 10 detik), 'stormStart', 'stormEnd'.
-export function stepHazards(hazards, universe, elapsed, dt) {
-  const events = [];
-  if (!hazards.stormActive && hazards.stormWarnAt === null && elapsed >= hazards.nextStormAt - CONFIG.stormWarnSeconds) {
-    hazards.stormWarnAt = elapsed;
-    events.push({ type: 'stormWarn', seconds: CONFIG.stormWarnSeconds });
-  }
-  if (!hazards.stormActive && hazards.stormWarnAt !== null && elapsed >= hazards.nextStormAt) {
-    hazards.stormActive = true;
-    hazards.stormUntil = elapsed + CONFIG.stormDurationSeconds;
-    events.push({ type: 'stormStart', seconds: CONFIG.stormDurationSeconds });
-  }
-  if (hazards.stormActive && elapsed >= hazards.stormUntil) {
-    hazards.stormActive = false;
-    hazards.stormWarnAt = null;
-    hazards.nextStormAt = elapsed + CONFIG.stormEverySeconds;
-    events.push({ type: 'stormEnd' });
-  }
-
-  // Asteroid mengorbit bintang pusat.
-  for (const rock of universe.asteroids) {
-    rock.angle += rock.speed * dt;
-    rock.rot += rock.spin * dt;
-  }
-  return events;
+// Paksa badai aktif sekarang (staging screenshot / tes).
+export function forceStorm(storm) {
+  storm.phase = 'active';
+  storm.phaseT = 0;
+  storm.count++;
 }
 
-// Kerusakan radiasi badai di langkah ini (0 bila aman). Aman = berada dalam
-// bayangan sebuah planet/bulan (radius stormShadowRadius dari pusatnya).
-export function stormDamagePerSecond(hazards, ship, universe) {
-  if (!hazards.stormActive) return 0;
-  for (const site of universe.sites) {
-    if (site.kind === 'station' || site.kind === 'derelict') continue;
-    const d = Math.hypot(ship.x - site.x, ship.y - site.y);
-    if (d < CONFIG.stormShadowRadius) return 0;
+export function updateStorm(storm, t, dt, onEvent) {
+  if (storm.phase === 'idle') {
+    if (t >= storm.nextAt) {
+      storm.phase = 'warn';
+      storm.phaseT = 0;
+      if (onEvent) onEvent('warn');
+    }
+  } else if (storm.phase === 'warn') {
+    storm.phaseT += dt;
+    if (storm.phaseT >= CFG.stormWarn) {
+      storm.phase = 'active';
+      storm.phaseT = 0;
+      if (onEvent) onEvent('active');
+    }
+  } else if (storm.phase === 'active') {
+    storm.phaseT += dt;
+    if (storm.phaseT >= CFG.stormLen) {
+      storm.phase = 'idle';
+      storm.phaseT = 0;
+      storm.nextAt = t + CFG.stormGap;
+      if (onEvent) onEvent('over');
+    }
   }
-  return CONFIG.stormHullDrain;
 }
 
-// Apakah kapal sedang berada dalam bayangan planet (untuk indikator HUD)?
-export function inPlanetShadow(ship, universe) {
-  for (const site of universe.sites) {
-    if (site.kind === 'station' || site.kind === 'derelict') continue;
-    if (Math.hypot(ship.x - site.x, ship.y - site.y) < CONFIG.stormShadowRadius) return site;
+// Apakah kapal terlindung dari radiasi (bayangan planet / stasiun)?
+export function isShadowed(ship, sector) {
+  const home = sector.home;
+  if (Math.hypot(ship.x - home.x, ship.y - home.y) < home.r + 320) return true;
+  for (const s of sector.sites) {
+    if (s.kind === 'anomali') continue;
+    if (Math.hypot(ship.x - s.x, ship.y - s.y) < s.r * 1.6) return true;
   }
-  return null;
+  return false;
 }

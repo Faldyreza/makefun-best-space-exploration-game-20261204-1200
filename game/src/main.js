@@ -1,571 +1,476 @@
-// ARUNIKA — game loop & state machine: menu → bermain → peta/pause → akhir.
-// Mengikat semua modul: fisika kapal, scan, mining, resource, bahaya, log,
-// render, audio, input. Satu-satunya file yang tahu soal DOM/HUD.
-import { CONFIG } from './config.js';
-import { seedFromUrl } from './random.js';
-import { generateUniverse } from './universe.js';
-import { createShip, stepShip, nearestSiteInRange } from './ship.js';
-import { createScanner, fireScan, stepScanner, revealedSitesSorted, scanEstimate } from './scan.js';
-import { createCargo, totalCargo, startMining, stepMining, tradeAtStation } from './resources.js';
-import { createMissionLog, addLog, formatMissionTime, lastLogEntries } from './log.js';
-import { createHazards, stepHazards, stormDamagePerSecond, inPlanetShadow } from './hazards.js';
-import { drawWorld, drawMinimap, drawFullMap } from './render.js';
-import { createAudio, unlockAudio, playScan, playDiscovery, playAlarm, setThrustHum, playThud } from './audio.js';
-import { createInput, bindInput, clearEdges } from './input.js';
+// ARUNIKA v2 — game loop, state, staging screenshot, API playtest.
+// Alur: menu -> playing (thrust/scan/mining/trade/storm) -> menang bila 8
+// situs dipetakan lalu kembali ke stasiun, kalah bila hull 0.
+// Staging deterministik: ?shot=start|play|end&seed=N, ?stormAt=N (badai
+// pertama, default 70 dtk). window.__arunika mengekspos state untuk bot
+// playtest end-to-end (baca state, kirim input keyboard sungguhan).
+import { CFG } from './config.js';
+import { generateSector } from './universe.js';
+import { makeShip, stepShip } from './ship.js';
+import { makeScan, doScan, updateScan, nearestKnownUnmapped, nearestUnknownBearing } from './scan.js';
+import { makeCargo, mineStep, tradeAll, resLabel } from './resources.js';
+import { makeLog, addLog, fmtTime } from './log.js';
+import { makeStorm, updateStorm, isShadowed, forceStorm } from './hazards.js';
+import { render, makeStars } from './render.js';
+import { makeAudio, attachAudio } from './audio.js';
+import { makeInput, attachInput, pollInput, consumePress, endFrameInput } from './input.js';
 
-const $ = (id) => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+const SEED = params.get('seed') || 'arunika-1';
+const SHOT = params.get('shot') || '';
+const STORM_AT = params.get('stormAt') ? Number(params.get('stormAt')) : null;
 
-function buildState(seed) {
-  const universe = generateUniverse(seed);
-  const home = universe.sites.find((s) => s.id === 'home');
-  const ship = createShip(home);
-  return {
-    seed,
-    universe,
-    ship,
-    scanner: createScanner(),
-    cargo: createCargo(),
-    log: createMissionLog(),
-    hazards: createHazards(),
-    input: createInput(),
-    audio: createAudio(),
-    camera: { x: ship.x, y: ship.y, zoom: CONFIG.cameraZoom },
-    particles: [],
-    navTarget: null,
-    screen: 'menu', // menu | playing | map | paused | over
-    prevScreen: 'playing',
-    now: 0,
-    won: false,
-    endReason: '',
-    sitesMapped: 0,
-    resourcesMined: 0,
-    score: 0,
-    stormWarned: false,
-    anomalyHintGiven: false,
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+function resize() {
+  canvas.width = Math.floor(window.innerWidth * window.devicePixelRatio);
+  canvas.height = Math.floor(window.innerHeight * window.devicePixelRatio);
+  canvas.style.width = window.innerWidth + 'px';
+  canvas.style.height = window.innerHeight + 'px';
+}
+window.addEventListener('resize', resize);
+resize();
+
+const game = {
+  screen: 'menu', // menu | playing | map | paused | end
+  time: 0,
+  score: 0,
+  sector: null,
+  ship: null,
+  cargo: makeCargo(),
+  log: makeLog(),
+  scan: makeScan(),
+  storm: null,
+  mine: { progress: 0 },
+  particles: [],
+  navTarget: null,
+  activeTarget: null,
+  nearSite: null,
+  hiddenCache: null,
+  input: makeInput(),
+  audio: makeAudio(),
+  queueScan: null,
+  clickAt: null,
+  endInfo: null,
+  fuelWarned: false,
+  view: { w: 0, h: 0, camX: 0, camY: 0, zoom: CFG.zoom },
+};
+attachAudio(game);
+attachInput(game, canvas);
+
+function newMission() {
+  game.sector = generateSector(SEED);
+  game.ship = makeShip(game.sector.home);
+  game.cargo = makeCargo();
+  game.log = makeLog();
+  game.scan = makeScan();
+  game.storm = makeStorm(STORM_AT);
+  game.mine = { progress: 0 };
+  game.particles = [];
+  game.navTarget = null;
+  game.activeTarget = null;
+  game.nearSite = null;
+  game.hiddenCache = null;
+  game.time = 0;
+  game.score = 0;
+  game.endInfo = null;
+  game.fuelWarned = false;
+  game.screen = 'playing';
+  addLog(game.log, 0, 'Misi dimulai — petakan 8 situs, kembali ke stasiun.');
+  addLog(game.log, 0, 'Tekan Q untuk scan, E untuk tambang/trade, M untuk peta.');
+}
+
+function addLogG(text) {
+  addLog(game.log, game.time, text);
+}
+
+// --- staging untuk screenshot (state nyata dari kode game sendiri) ---
+function applyStaging() {
+  if (SHOT === 'start') {
+    game.screen = 'menu';
+    return;
+  }
+  if (SHOT === 'play') {
+    newMission();
+    // Keadaan misi berjalan: semua situs dikenal, kapal dekat planet,
+    // cargo terisi, log 6 baris, pulse scan aktif, badai AKTIF.
+    for (const s of game.sector.sites) s.known = true;
+    const target = game.sector.sites[2];
+    game.ship.x = target.x - target.r - 320;
+    game.ship.y = target.y + 180;
+    game.ship.vx = 40;
+    game.ship.vy = -20;
+    game.ship.fuel = 76.5;
+    game.cargo = { he3: 24, ti: 12, es: 8, art: 0 };
+    game.time = 245;
+    game.score = 1000;
+    game.navTarget = { x: target.x, y: target.y };
+    addLogG('Mahameru: deposit Helium-3 42u');
+    addLogG('Nusa: ditambang 39u Titanium');
+    addLogG('Karst: dipetakan ✓');
+    addLogG('Sinyal lemah dari arah timur — coba deep scan');
+    addLogG('Sabuk asteroid di depan, hati-hati');
+    addLogG('Scan: 3 situs dalam jangkauan');
+    game.scan.pulse = { x: game.ship.x, y: game.ship.y, r: 420, maxR: CFG.scanRadius, a: 0.7 };
+    forceStorm(game.storm);
+    game.screen = 'playing';
+    return;
+  }
+  if (SHOT === 'end') {
+    newMission();
+    for (const s of game.sector.sites) { s.known = true; s.mapped = true; }
+    game.cargo = { he3: 46, ti: 38, es: 21, art: 2 };
+    game.time = 742;
+    game.score = 10212;
+    addLogG('Karst: dipetakan ✓');
+    addLogG('Nusa: ditambang 39u Titanium');
+    addLogG('Mahameru: deposit Helium-3 42u');
+    addLogG('Sangkuriang: dipetakan ✓');
+    addLogG('Bromo: dipetakan ✓');
+    addLogG('Krakatau: dipetakan ✓');
+    addLogG('Pelaut Tua: Artefak ditemukan!');
+    addLogG('Sinyal Tujuh: sinyal berulang 7 detik');
+    addLogG('Kembali ke stasiun — sektor lengkap!');
+    endMission(true, true);
+    return;
+  }
+  game.screen = 'menu';
+}
+
+function mappedCount() {
+  return game.sector.sites.filter((s) => s.mapped && s.counted !== false).length;
+}
+
+function endMission(won, staged) {
+  const ship = game.ship;
+  const res = game.cargo.he3 + game.cargo.ti + game.cargo.es + game.cargo.art;
+  let bonus = 0;
+  if (won) {
+    bonus = Math.round(ship.fuel) * 20 + Math.round(ship.hull) * 10;
+    game.score += bonus;
+  }
+  game.endInfo = {
+    won,
+    sites: mappedCount(),
+    resource: res,
+    time: game.time,
+    score: game.score,
+    bonus,
+    staged: !!staged,
   };
+  game.screen = 'end';
+  if (won) {
+    addLogG(`MISI SELESAI — sektor terpetakan ${mappedCount()}/8, skor ${game.score}`);
+    game.audio.win();
+  } else {
+    addLogG('MISI GAGAL — kapal hilang.');
+  }
 }
 
-function computeScore(state) {
-  const mapped = state.universe.explorableSites().filter((s) => s.visited).length;
-  const timeBonus = state.won
-    ? Math.max(0, CONFIG.scoreTimeBonusCap - Math.floor(state.log.elapsed) * CONFIG.scoreTimeBonusPerSecond)
-    : 0;
-  return (
-    mapped * CONFIG.scorePerSite +
-    state.resourcesMined * CONFIG.scorePerResourceUnit +
-    state.cargo.artifact * CONFIG.scorePerArtifact +
-    timeBonus
-  );
+function startMission() {
+  newMission();
+  game.audio.setHum(false);
 }
 
-function markVisited(state, site) {
-  if (site.visited || site.id === 'home') return;
-  site.visited = true;
-  state.sitesMapped += 1;
-  addLog(state.log, `${site.name} dipetakan — ${site.flavor}`, 'discovery');
-  playDiscovery(state.audio);
-  burstParticles(state, site.x, site.y, '#7dff9a', 26);
-  if (site.kind === 'anomaly' && !state.anomalyHintGiven) {
-    state.anomalyHintGiven = true;
-    const hidden = state.universe.anomalies.find((a) => a.hidden);
-    if (hidden) {
-      hidden.hidden = false;
-      hidden.revealed = true;
-      addLog(
-        state.log,
-        `Sinyal anomali menunjuk koordinat baru: ${hidden.name} di sektor jauh!`,
-        'discovery',
-      );
+// --- update (hanya saat playing) ---
+function update(dt) {
+  const ship = game.ship;
+  const input = game.input;
+  game.time += dt;
+  pollInput(input);
+
+  // Klik kiri -> nav target (konversi layar ke dunia).
+  if (game.clickAt) {
+    const v = game.view;
+    game.navTarget = {
+      x: (game.clickAt.sx - v.w / 2) / v.zoom + v.camX,
+      y: (game.clickAt.sy - v.h / 2) / v.zoom + v.camY,
+    };
+    game.clickAt = null;
+  }
+  // Scan: Q (Shift+Q = deep) atau klik kanan.
+  if (consumePress(input, 'q') || game.queueScan) {
+    const deep = input.keys.has('Shift') || game.queueScan === 'deep';
+    game.queueScan = null;
+    const r = doScan(game, deep);
+    if (r.ok && r.found.length > 0) {
+      addLogG(`Scan: ${r.found.map((s) => s.name).join(', ')} terungkap`);
+      game.score += r.found.length * 25;
+    } else if (r.ok) {
+      addLogG(deep ? 'Deep scan: tidak ada situs baru' : 'Scan: tidak ada situs baru');
+    } else {
+      addLogG('Scan gagal — fuel habis!');
     }
   }
-  updateObjective(state);
-}
+  // Peta penuh / jeda.
+  if (consumePress(input, 'm')) game.screen = game.screen === 'map' ? 'playing' : 'map';
+  if (consumePress(input, 'p')) {
+    game.screen = 'paused';
+    game.audio.setHum(false);
+  }
+  if (game.screen !== 'playing') return;
 
-function burstParticles(state, x, y, color, count) {
-  for (let i = 0; i < count; i++) {
-    const a = Math.random() * Math.PI * 2;
-    const speed = 30 + Math.random() * 90;
-    state.particles.push({
-      x, y,
-      vx: Math.cos(a) * speed,
-      vy: Math.sin(a) * speed,
-      life: 0.7 + Math.random() * 0.5,
-      maxLife: 1.2,
-      size: 1.5 + Math.random() * 2,
-      color,
+  // Fisika kapal.
+  const events = [];
+  stepShip(ship, { tx: input.tx, ty: input.ty, brake: input.brake }, game.sector, dt, game.time, events);
+  for (const ev of events) {
+    if (ev.type === 'bump') { addLogG(`Benturan di ${ev.site} — hull berkurang`); game.audio.bump(); }
+    if (ev.type === 'asteroid') { addLogG('Tabrakan asteroid! Hull -9'); game.audio.bump(); }
+    if (ev.type === 'heat') { addLogG('Peringatan: terlalu dekat dengan bintang!'); }
+  }
+  game.audio.setHum(ship.thrusting && ship.fuel > 0);
+
+  // Partikel thruster.
+  if (ship.thrusting && ship.fuel > 0) {
+    const bx = ship.x - Math.cos(ship.angle) * CFG.shipRadius;
+    const by = ship.y - Math.sin(ship.angle) * CFG.shipRadius;
+    game.particles.push({
+      x: bx, y: by,
+      vx: -Math.cos(ship.angle) * 90 + (Math.random() - 0.5) * 40,
+      vy: -Math.sin(ship.angle) * 90 + (Math.random() - 0.5) * 40,
+      life: 0.5, max: 0.5, color: '#ffb347', size: 3,
     });
   }
-}
-
-function updateObjective(state) {
-  const total = state.universe.explorableSites().length;
-  const done = state.universe.explorableSites().filter((s) => s.visited).length;
-  const el = $('objective');
-  if (!el) return;
-  if (done >= total) {
-    el.textContent = `PETA LENGKAP ${done}/${total} — KEMBALI KE ${CONFIG.homeStationName.toUpperCase()}!`;
-    el.classList.add('objective-done');
-  } else {
-    el.textContent = `PETAKAN SEKTOR: ${done}/${total} SITUS`;
-    el.classList.remove('objective-done');
+  for (const p of game.particles) {
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.life -= dt;
   }
-}
+  game.particles = game.particles.filter((p) => p.life > 0);
 
-function endMission(state, won, reason) {
-  if (state.screen === 'over') return;
-  state.screen = 'over';
-  state.won = won;
-  state.endReason = reason;
-  state.score = computeScore(state);
-  setThrustHum(state.audio, false);
-  updateObjective(state);
-  const total = state.universe.explorableSites().length;
-  const done = state.universe.explorableSites().filter((s) => s.visited).length;
-  $('end-title').textContent = won ? 'MISI SELESAI — SEKTOR TERPETAKAN' : 'MISI GAGAL';
-  $('end-title').className = won ? 'end-win' : 'end-lose';
-  $('end-reason').textContent = reason;
-  $('end-stats').innerHTML =
-    `Situs dipetakan: <b>${done}/${total}</b> &nbsp;·&nbsp; ` +
-    `Resource ditambang: <b>${state.resourcesMined}u</b> &nbsp;·&nbsp; ` +
-    `Waktu misi: <b>${formatMissionTime(state.log.elapsed)}</b> &nbsp;·&nbsp; ` +
-    `Skor akhir: <b>${state.score}</b>`;
-  $('end-log').innerHTML = state.log.entries
-    .map((e) => `<div class="log-line log-${e.kind}"><span class="log-time">${e.time}</span> ${escapeHtml(e.text)}</div>`)
-    .join('');
-  $('screen-end').classList.remove('hidden');
-  $('screen-pause').classList.add('hidden');
-  $('screen-map').classList.add('hidden');
-  addLog(state.log, won ? 'Misi selesai. Sektor Arunika terpetakan penuh.' : `Misi gagal: ${reason}`, 'system');
-}
-
-function escapeHtml(s) {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
-
-// --- Staging screenshot deterministik (?shot=start|play|end&seed=N) --------
-function stageShot(state, shot) {
-  const home = state.universe.sites.find((s) => s.id === 'home');
-  if (shot === 'start') {
-    // Layar judul di atas sektor yang sudah tergambar; log berisi briefing.
-    state.screen = 'menu';
-    addLog(state.log, 'Briefing: petakan 8 situs sektor Arunika, lalu pulang.', 'system');
-    addLog(state.log, 'Peringatan: badai matahari berkala. Cari bayangan planet.', 'danger');
-    state.camera.x = 0;
-    state.camera.y = 0;
-    return;
-  }
-  if (shot === 'play') {
-    startMission(state);
-    // Kapal parkir di orbit planet pertama, scan baru saja ditembakkan.
-    const target = state.universe.sites.find((s) => s.kind === 'planet') || state.universe.sites[1];
-    state.ship.x = target.x - target.radius - 150;
-    state.ship.y = target.y - 40;
-    state.ship.vx = 0;
-    state.ship.vy = 0;
-    state.ship.angle = 0;
-    state.ship.fuel = 78;
-    state.cargo.helium3 = 24;
-    state.cargo.titanium = 12;
-    state.cargo.ice = 8;
-    target.revealed = true;
-    target.visited = true;
-    state.sitesMapped = 1;
-    const second = state.universe.sites.find((s) => s !== target && s.kind !== 'station');
-    if (second) second.revealed = true;
-    addLog(state.log, `${target.name} dipetakan — ${target.flavor}`, 'discovery');
-    addLog(state.log, `Scan: ${second ? second.name : 'situs'} terdeteksi, ${second ? scanEstimate(second, 420) : '—'}`, 'scan');
-    addLog(state.log, 'Mining: Helium-3 24u dimuat ke kargo.', 'mining');
-    addLog(state.log, 'Nav: set target ke planet berikutnya, hemat fuel via slingshot.', 'info');
-    fireScan(state.scanner, state.ship, state.universe, state.now, false, null);
-    state.scanner.cooldownUntil = 0; // boleh scan ulang (untuk foto pulse)
-    state.navTarget = { x: second ? second.x : target.x, y: second ? second.y : target.y };
-    updateObjective(state);
-    return;
-  }
-  if (shot === 'end') {
-    startMission(state);
-    // Misi menang: semua situs terpetakan, log lengkap, kembali ke stasiun.
-    for (const s of state.universe.explorableSites()) {
-      s.visited = true;
-      s.revealed = true;
-    }
-    state.sitesMapped = state.universe.explorableSites().length;
-    state.resourcesMined = 214;
-    state.cargo.helium3 = 46;
-    state.cargo.titanium = 38;
-    state.cargo.ice = 21;
-    state.cargo.artifact = 2;
-    state.ship.fuel = 34;
-    state.ship.x = home.x + 150;
-    state.ship.y = home.y + 40;
-    state.log.elapsed = 742;
-    addLog(state.log, 'Karst dipetakan — Planet desert. Deposit Titanium kaya.', 'discovery');
-    addLog(state.log, 'Nusa dipetakan — Planet ocean. Deposit Es Air kaya.', 'discovery');
-    addLog(state.log, 'Anomali Sinyal dipetakan — Sinyal berulang 7 detik.', 'discovery');
-    addLog(state.log, 'Sinyal anomali menunjuk koordinat baru: Anomali Senyap di sektor jauh!', 'discovery');
-    addLog(state.log, 'Mining: Titanium 46u dimuat ke kargo.', 'mining');
-    addLog(state.log, 'Badai matahari! Berlindung di bayangan Mahameru.', 'danger');
-    addLog(state.log, 'Tukar resource di stasiun: +38 fuel, hull pulih.', 'info');
-    addLog(state.log, 'Semua situs terpetakan. Kembali ke stasiun induk.', 'system');
-    endMission(state, true, 'Seluruh sektor terpetakan dan KSV Arunika kembali ke stasiun induk dengan selamat.');
-    return;
-  }
-}
-
-function startMission(state) {
-  state.screen = 'playing';
-  $('screen-start').classList.add('hidden');
-  $('screen-end').classList.add('hidden');
-  $('screen-pause').classList.add('hidden');
-  $('screen-map').classList.add('hidden');
-  unlockAudio(state.audio);
-  if (state.log.entries.length === 0) {
-    addLog(state.log, 'Misi dimulai. KSV Arunika meninggalkan stasiun induk.', 'system');
-    addLog(state.log, 'Tahan Q untuk scan. Dekati planet lalu tekan E untuk menambang.', 'info');
-  }
-  updateObjective(state);
-}
-
-function toggleMap(state) {
-  if (state.screen === 'map') {
-    state.screen = 'playing';
-    $('screen-map').classList.add('hidden');
-  } else if (state.screen === 'playing') {
-    state.screen = 'map';
-    $('screen-map').classList.remove('hidden');
-  }
-}
-
-function togglePause(state) {
-  if (state.screen === 'playing') {
-    state.screen = 'paused';
-    $('screen-pause').classList.remove('hidden');
-    setThrustHum(state.audio, false);
-  } else if (state.screen === 'paused') {
-    state.screen = 'playing';
-    $('screen-pause').classList.add('hidden');
-  }
-}
-
-// --- HUD ------------------------------------------------------------------
-function updateHud(state) {
-  const ship = state.ship;
-  $('fuel-fill').style.width = `${Math.max(0, ship.fuel)}%`;
-  $('fuel-num').textContent = `${ship.fuel.toFixed(0)} / ${CONFIG.fuelMax}`;
-  $('fuel-fill').classList.toggle('low', ship.fuel < 25);
-  $('hull-fill').style.width = `${Math.max(0, ship.hull)}%`;
-  $('hull-num').textContent = `${ship.hull.toFixed(0)} / ${CONFIG.hullMax}`;
-  $('hull-fill').classList.toggle('low', ship.hull < 30);
-  $('clock').textContent = formatMissionTime(state.log.elapsed);
-  $('res-he').textContent = `${state.cargo.helium3}u`;
-  $('res-ti').textContent = `${state.cargo.titanium}u`;
-  $('res-ice').textContent = `${state.cargo.ice}u`;
-  $('res-art').textContent = `${state.cargo.artifact}`;
-  $('score').textContent = `${computeScore(state)}`;
-
-  // Tombol aksi + hint kontrol hanya relevan saat bermain.
-  const inGame = state.screen === 'playing';
-  $('touch-buttons').style.display = inGame ? 'flex' : 'none';
-  $('controls-hint').style.display = inGame ? 'block' : 'none';
-  // Objektif disembunyikan di menu (kartu judul menutupinya).
-  $('objective').style.display = state.screen === 'menu' ? 'none' : 'block';
-
-  // Panel log: 6 baris terakhir.
-  const lines = lastLogEntries(state.log, 6)
-    .map((e) => `<div class="log-line log-${e.kind}"><span class="log-time">${e.time}</span> ${escapeHtml(e.text)}</div>`)
-    .join('');
-  $('log-lines').innerHTML = lines;
-
-  // Peringatan badai.
-  const banner = $('storm-banner');
-  if (state.hazards.stormActive) {
-    banner.textContent = '⚠ BADAI MATAHARI — CARI BAYANGAN PLANET!';
-    banner.classList.remove('hidden');
-    banner.classList.add('storm-active');
-  } else if (state.hazards.stormWarnAt !== null) {
-    const left = Math.max(0, Math.ceil(state.hazards.nextStormAt - state.log.elapsed));
-    banner.textContent = `⚠ BADAI MATAHARI DALAM ${left} DETIK — MENUJU BAYANGAN PLANET`;
-    banner.classList.remove('hidden');
-    banner.classList.remove('storm-active');
-  } else {
-    banner.classList.add('hidden');
-  }
-
-  // Prompt kontekstual (E / Q).
-  const prompt = $('interact-prompt');
-  if (state.screen === 'playing') {
-    const home = state.universe.sites.find((s) => s.id === 'home');
-    const nearHome = Math.hypot(ship.x - home.x, ship.y - home.y) - home.radius < CONFIG.tradeRange;
-    const nearSite = nearestSiteInRange(ship, state.universe, CONFIG.mineRange);
-    if (nearHome && totalCargo(state.cargo) > 0) {
-      prompt.textContent = '[E] TUKAR RESOURCE DI STASIUN — fuel & perbaikan hull';
-      prompt.classList.remove('hidden');
-    } else if (nearSite && nearSite.id !== 'home' && !nearSite.mined && nearSite.deposit > 0) {
-      prompt.textContent = `[E] TAMBANG ${nearSite.name.toUpperCase()} — ${CONFIG.resourceNames[nearSite.resource]} ${nearSite.deposit}u`;
-      prompt.classList.remove('hidden');
-    } else if (ship.mining) {
-      prompt.textContent = 'MENAMBANG… TETAP DIAM';
-      prompt.classList.remove('hidden');
-    } else {
-      prompt.classList.add('hidden');
-    }
-  } else {
-    prompt.classList.add('hidden');
-  }
-
-  // Kompas ke target aktif (situs terungkap terdekat yang belum dikunjungi).
-  const compass = $('compass');
-  const next = revealedSitesSorted(ship, state.universe).find(({ site }) => !site.visited);
-  if (next && state.screen === 'playing') {
-    const dx = next.site.x - ship.x;
-    const dy = next.site.y - ship.y;
-    const deg = Math.round((Math.atan2(dy, dx) * 180) / Math.PI);
-    const arrow = deg >= -45 && deg < 45 ? '→' : deg >= 45 && deg < 135 ? '↓' : deg >= 135 || deg < -135 ? '←' : '↑';
-    compass.textContent = `${arrow} ${next.site.name.toUpperCase()} — ${Math.round(next.dist)}u`;
-    compass.classList.remove('hidden');
-  } else {
-    compass.classList.add('hidden');
-  }
-
-  // Minimap selalu digambar (juga di menu: sektor terlihat sejak judul).
-  drawMinimap($('minimap'), state);
-  if (state.screen === 'map') {
-    drawFullMap($('fullmap'), state);
-  }
-}
-
-// --- Loop utama -------------------------------------------------------------
-function main() {
-  const params = new URLSearchParams(window.location.search);
-  const shot = params.get('shot');
-  const seed = seedFromUrl();
-  const state = buildState(seed);
-
-  const canvas = $('game');
-  const ctx = canvas.getContext('2d');
-  const minimap = $('minimap');
-  minimap.width = CONFIG.minimapSize;
-  minimap.height = CONFIG.minimapSize;
-  const fullmap = $('fullmap');
-
-  function resize() {
-    canvas.width = window.innerWidth;
-    canvas.height = window.innerHeight;
-    const size = Math.min(window.innerWidth - 60, 860);
-    fullmap.width = size;
-    fullmap.height = Math.round(size * 0.72);
-  }
-  window.addEventListener('resize', resize);
-  resize();
-
-  bindInput(state.input, canvas, {
-    onClick: (cx, cy) => {
-      if (state.screen !== 'playing') return;
-      // Klik = nav target: konversi layar -> dunia.
-      const rect = canvas.getBoundingClientRect();
-      const wx = state.camera.x + (cx - rect.left - canvas.width / 2) / state.camera.zoom;
-      const wy = state.camera.y + (cy - rect.top - canvas.height / 2) / state.camera.zoom;
-      state.navTarget = { x: wx, y: wy };
-      addLog(state.log, `Nav target diset: ${Math.round(wx)}, ${Math.round(wy)}.`, 'info');
-    },
-    onEnter: () => {
-      if (state.screen === 'menu') startMission(state);
-    },
-  });
-
-  $('btn-start').addEventListener('click', () => startMission(state));
-  $('btn-resume').addEventListener('click', () => togglePause(state));
-  $('btn-restart').addEventListener('click', () => window.location.reload());
-  $('btn-restart-2').addEventListener('click', () => window.location.reload());
-  $('btn-map-close').addEventListener('click', () => toggleMap(state));
-  $('btn-brake').addEventListener('mousedown', () => { state.input.brake = true; });
-  $('btn-brake').addEventListener('mouseup', () => { state.input.brake = false; });
-  $('btn-scan').addEventListener('click', () => { state.input.scanPressed = true; });
-  $('btn-mine').addEventListener('click', () => { state.input.interactPressed = true; });
-
-  // Handle debug untuk playtest lokal (bukan bagian gameplay).
-  window.__arunika = {
-    state,
-    start: () => startMission(state),
-    setFuel: (v) => { state.ship.fuel = v; },
-    setHull: (v) => { state.ship.hull = v; },
-    teleport: (x, y) => { state.ship.x = x; state.ship.y = y; state.ship.vx = 0; state.ship.vy = 0; },
-    scan: () => fireScan(state.scanner, state.ship, state.universe, state.now, false, (site, d) => {
-      addLog(state.log, `Scan: ${site.name} — ${site.kind}, ${scanEstimate(site, d)}.`, 'scan');
-    }),
-  };
-
-  if (shot) stageShot(state, shot);
-  else updateObjective(state);
-
-  let last = performance.now();
-  function frame(nowMs) {
-    const dt = Math.min(0.05, (nowMs - last) / 1000);
-    last = nowMs;
-    state.now = nowMs / 1000;
-
-    const input = state.input;
-
-    // Jeda bisa di-toggle dari playing DAN dari paused (tombol P / Esc).
-    if (input.pausePressed && (state.screen === 'playing' || state.screen === 'paused')) {
-      togglePause(state);
-    }
-
-    if (state.screen === 'menu') {
-      // Kamera melayang pelan di atas sektor sebagai latar judul.
-      state.camera.x = Math.cos(state.now * 0.05) * 900;
-      state.camera.y = Math.sin(state.now * 0.04) * 700;
-      stepScanner(state.scanner, state.now);
-    }
-
-    if (state.screen === 'playing' || state.screen === 'map') {
-      // Toggle peta (M). Jeda (P) sudah ditangani di atas.
-      if (input.mapPressed) toggleMap(state);
-
-      if (state.screen === 'playing') {
-        state.log.elapsed += dt;
-
-        // Scan (Q / klik kanan / tombol SCAN).
-        if (input.scanPressed || input.rightClick) {
-          const newly = fireScan(state.scanner, state.ship, state.universe, state.now, false, (site, d) => {
-            addLog(state.log, `Scan: ${site.name} — ${site.kind}, ${scanEstimate(site, d)}.`, 'scan');
-          });
-          if (newly.length > 0 || state.ship.fuel >= CONFIG.scanFuelCost) playScan(state.audio);
-        }
-
-        // Interaksi (E / tombol): tambang atau tukar di stasiun.
-        if (input.interactPressed) {
-          const home = state.universe.sites.find((s) => s.id === 'home');
-          const nearHome = Math.hypot(state.ship.x - home.x, state.ship.y - home.y) - home.radius < CONFIG.tradeRange;
-          if (nearHome && totalCargo(state.cargo) > 0) {
-            const result = tradeAtStation(state.ship, state.cargo);
-            if (result) {
-              addLog(state.log, `Tukar resource di stasiun: +${result.fuelGained} fuel, +${result.hullGained} hull.`, 'info');
-              playDiscovery(state.audio);
-            }
-          } else {
-            const site = nearestSiteInRange(state.ship, state.universe, CONFIG.mineRange);
-            if (site && site.id !== 'home' && startMining(state.ship, site)) {
-              addLog(state.log, `Menambang ${site.name}…`, 'mining');
-            }
-          }
-        }
-
-        // Fisika kapal.
-        const physEvents = stepShip(state.ship, input, state.universe, dt, state.now);
-        for (const ev of physEvents) {
-          if (ev.type === 'asteroidHit') {
-            addLog(state.log, `Tabrakan asteroid! Hull -${ev.damage}.`, 'danger');
-            playThud(state.audio);
-            burstParticles(state, state.ship.x, state.ship.y, '#ff9a3d', 18);
-          } else if (ev.type === 'starHeat') {
-            addLog(state.log, 'Terlalu dekat bintang! Hull terbakar.', 'danger');
-          }
-        }
-
-        // Mining berjalan.
-        if (state.ship.mining) {
-          const result = stepMining(state.ship, state.cargo, dt);
-          if (result && result.done) {
-            state.resourcesMined += result.amount;
-            addLog(
-              state.log,
-              `Mining selesai: ${CONFIG.resourceNames[result.site.resource]} ${result.amount}u dari ${result.site.name}.`,
-              'mining',
-            );
-            playDiscovery(state.audio);
-            burstParticles(state, state.ship.x, state.ship.y, '#7dff9a', 20);
-            markVisited(state, result.site);
-          } else if (result && result.cancelled) {
-            addLog(state.log, 'Mining batal — kapal menjauh dari situs.', 'info');
-          }
-        }
-
-        // Bahaya: badai + asteroid.
-        const hazEvents = stepHazards(state.hazards, state.universe, state.log.elapsed, dt);
-        for (const ev of hazEvents) {
-          if (ev.type === 'stormWarn') {
-            addLog(state.log, `Peringatan: badai matahari dalam ${ev.seconds} detik! Cari bayangan planet.`, 'danger');
-            playAlarm(state.audio);
-          } else if (ev.type === 'stormStart') {
-            addLog(state.log, 'Badai matahari melanda sektor!', 'danger');
-          } else if (ev.type === 'stormEnd') {
-            addLog(state.log, 'Badai mereda. Sektor aman untuk sementara.', 'info');
-          }
-        }
-        const stormDrain = stormDamagePerSecond(state.hazards, state.ship, state.universe);
-        if (stormDrain > 0) {
-          state.ship.hull = Math.max(0, state.ship.hull - stormDrain * dt);
-          if (Math.floor(state.log.elapsed * 2) !== Math.floor((state.log.elapsed - dt) * 2)) {
-            addLog(state.log, 'Radiasi badai merusak hull! Cari bayangan planet.', 'danger');
-          }
-        }
-
-        // Partikel thruster.
-        if (state.ship.thrusting && state.ship.fuel > 0) {
-          const back = state.ship.angle + Math.PI;
-          state.particles.push({
-            x: state.ship.x + Math.cos(back) * 14,
-            y: state.ship.y + Math.sin(back) * 14,
-            vx: Math.cos(back) * 60 + (Math.random() - 0.5) * 30,
-            vy: Math.sin(back) * 60 + (Math.random() - 0.5) * 30,
-            life: 0.5,
-            maxLife: 0.5,
-            size: 2 + Math.random() * 2,
-            color: '#ffb347',
-          });
-        }
-        setThrustHum(state.audio, state.ship.thrusting && state.ship.fuel > 0);
-
-        // Kunjungan: kapal cukup dekat = situs dipetakan.
-        for (const site of state.universe.explorableSites()) {
-          if (site.hidden && !site.revealed) continue;
-          const d = Math.hypot(state.ship.x - site.x, state.ship.y - site.y);
-          if (d < site.radius + 150) markVisited(state, site);
-        }
-
-        // Kamera mengikuti kapal dengan halus.
-        state.camera.x += (state.ship.x - state.camera.x) * Math.min(1, dt * 4);
-        state.camera.y += (state.ship.y - state.camera.y) * Math.min(1, dt * 4);
-
-        // Menang: peta lengkap + kembali ke stasiun induk.
-        const total = state.universe.explorableSites().length;
-        const done = state.universe.explorableSites().filter((s) => s.visited).length;
-        const home = state.universe.sites.find((s) => s.id === 'home');
-        if (done >= total && Math.hypot(state.ship.x - home.x, state.ship.y - home.y) - home.radius < CONFIG.tradeRange) {
-          endMission(state, true, 'Seluruh sektor terpetakan dan KSV Arunika kembali ke stasiun induk dengan selamat.');
-        }
-
-        // Kalah: hull habis.
-        if (state.ship.hull <= 0) {
-          endMission(state, false, state.ship.fuel <= 0
-            ? 'Fuel habis di antariksa dalam, hull runtuh sebelum bantuan tiba.'
-            : 'Hull KSV Arunika hancur. Kapal hilang di sektor Arunika.');
-        }
-
-        // Nav target tercapai?
-        if (state.navTarget) {
-          const d = Math.hypot(state.ship.x - state.navTarget.x, state.ship.y - state.navTarget.y);
-          if (d < 60) state.navTarget = null;
-        }
+  // Situs terdekat + pemetaan otomatis.
+  let near = null;
+  let nearD = Infinity;
+  for (const s of game.sector.sites) {
+    const d = Math.hypot(ship.x - s.x, ship.y - s.y);
+    if (d < nearD) { nearD = d; near = s; }
+    if (!s.mapped && d <= s.r + CFG.mapRange) {
+      s.mapped = true;
+      game.score += 1000;
+      addLogG(`${s.name}: dipetakan ✓ (+1000)`);
+      game.audio.jingle();
+      game.particles.push({ x: s.x, y: s.y, vx: 0, vy: 0, life: 0.8, max: 0.8, color: '#4ade80', size: 6 });
+      if (s.kind === 'anomali' && !game.hiddenCache) {
+        // Anomali memberi koordinat situs tersembunyi (reward pergi jauh).
+        const cache = {
+          id: 99, name: 'Kapsul Kuno', kind: 'cache', x: s.x + 1500, y: s.y - 900,
+          r: 60, res: 'art', amount: 2, color: '#b46ae0', glow: '#d9a0ff',
+          ring: false, mapped: false, mined: false, known: true, counted: false,
+        };
+        game.sector.sites.push(cache);
+        game.hiddenCache = cache;
+        addLogG('Anomali: sinyal berulang 7 detik — koordinat Kapsul Kuno diterima!');
       }
     }
-
-    // Partikel selalu maju (juga di menu, untuk latar hidup).
-    state.particles = state.particles.filter((p) => {
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
-      p.life -= dt;
-      return p.life > 0;
-    });
-    stepScanner(state.scanner, state.now);
-
-    drawWorld(ctx, { w: canvas.width, h: canvas.height }, state);
-    updateHud(state);
-    clearEdges(input);
-    requestAnimationFrame(frame);
   }
+  game.nearSite = near && nearD <= near.r + CFG.mineRange + 40 ? near : null;
+
+  // Mining.
+  const mineRes = mineStep(game, dt);
+  if (mineRes === 'mining' && Math.random() < dt * 8) {
+    game.particles.push({
+      x: ship.x + (Math.random() - 0.5) * 30, y: ship.y + (Math.random() - 0.5) * 30,
+      vx: 0, vy: -20, life: 0.4, max: 0.4, color: '#facc15', size: 2,
+    });
+  }
+  // Trade di stasiun induk (E saat dekat).
+  const dh = Math.hypot(ship.x - game.sector.home.x, ship.y - game.sector.home.y);
+  if (dh <= CFG.tradeRange && input.mine && consumePress(input, 'e')) {
+    const g = tradeAll(game);
+    if (g) {
+      addLogG(`Trade di stasiun: +${g.fuel.toFixed(0)} fuel, +${g.hull.toFixed(0)} hull, +${g.score} skor`);
+      game.audio.jingle();
+    }
+  }
+  // E ditekan tapi bukan trade: mining sudah ditangani mineStep (tahan E).
+  consumePress(input, 'e');
+
+  // Badai matahari.
+  updateStorm(game.storm, game.time, dt, (ev) => {
+    if (ev === 'warn') { addLogG('PERINGATAN: badai matahari mendekat!'); game.audio.alarm(); }
+    if (ev === 'active') addLogG('Badai matahari aktif — cari bayangan planet!');
+    if (ev === 'over') {
+      game.score += 150;
+      addLogG('Badai dilewati (+150)');
+    }
+  });
+  if (game.storm.phase === 'active' && !isShadowed(ship, game.sector)) {
+    ship.hull = Math.max(0, ship.hull - CFG.stormDps * dt);
+  }
+
+  // Peringatan fuel.
+  if (!game.fuelWarned && ship.fuel < 25) {
+    game.fuelWarned = true;
+    addLogG('Bahan bakar menipis! Kembali ke stasiun atau trade He-3.');
+  }
+
+  // Target aktif untuk kompas.
+  const known = nearestKnownUnmapped(game);
+  if (known) {
+    game.activeTarget = known.site;
+  } else if (mappedCount() >= CFG.sites) {
+    game.activeTarget = { name: 'STASIUN INDUK', x: game.sector.home.x, y: game.sector.home.y };
+  } else {
+    const bearing = nearestUnknownBearing(game);
+    game.activeTarget = bearing
+      ? { name: 'SINYAL ???', x: ship.x + Math.cos(bearing.angle) * 1000, y: ship.y + Math.sin(bearing.angle) * 1000 }
+      : null;
+  }
+
+  updateScan(game, dt);
+
+  // Menang: 8 situs + kembali ke stasiun. Kalah: hull 0.
+  if (mappedCount() >= CFG.sites && dh <= CFG.tradeRange) {
+    endMission(true, false);
+    return;
+  }
+  if (ship.hull <= 0) {
+    endMission(false, false);
+  }
+}
+
+// --- overlay menu / jeda / akhir ---
+function drawCenterPanel(title, lines, btnLabel, btnRect) {
+  const w = game.view.w;
+  const h = game.view.h;
+  ctx.fillStyle = 'rgba(3,6,16,0.82)';
+  ctx.fillRect(0, 0, w, h);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#e8ecff';
+  ctx.font = '700 52px monospace';
+  ctx.fillText(title, w / 2, h / 2 - 110);
+  ctx.font = '15px monospace';
+  ctx.fillStyle = '#aeb9d6';
+  lines.forEach((ln, i) => ctx.fillText(ln, w / 2, h / 2 - 62 + i * 24));
+  if (btnLabel) {
+    ctx.fillStyle = '#0ea5e9';
+    ctx.fillRect(btnRect.x, btnRect.y, btnRect.w, btnRect.h);
+    ctx.fillStyle = '#fff';
+    ctx.font = '700 20px monospace';
+    ctx.fillText(btnLabel, w / 2, btnRect.y + 34);
+  }
+}
+
+function drawMenu() {
+  const w = game.view.w;
+  const btn = { x: w / 2 - 130, y: game.view.h / 2 + 30, w: 260, h: 52 };
+  game.menuBtn = btn;
+  drawCenterPanel('ARUNIKA', [
+    'Ekspedisi antariksa — petakan sektor bintang tak dikenal.',
+    'Terbang dengan WASD (S = rem), Q scan, E tambang/trade, M peta.',
+    'Petakan 8 situs lalu kembali ke Stasiun Induk sebelum fuel habis.',
+    'Waspada badai matahari dan sabuk asteroid.',
+  ], '▶  MULAI MISI', btn);
+}
+
+function drawPaused() {
+  drawCenterPanel('JEDA', ['Tekan P untuk melanjutkan misi.'], null, null);
+}
+
+function drawEnd() {
+  const e = game.endInfo;
+  const w = game.view.w;
+  const btn = { x: w / 2 - 130, y: game.view.h / 2 + 90, w: 260, h: 52 };
+  game.endBtn = btn;
+  const title = e.won ? 'MISI SELESAI' : 'MISI GAGAL';
+  const sub = e.won ? 'SEKTOR TERPETAKAN — KSV ARUNIKA KEMBALI DENGAN SELAMAT' : 'KAPAL HILANG — SEKTOR TAK SEMPAT TERPETAKAN';
+  drawCenterPanel(title, [
+    sub,
+    `Situs ${e.sites}/8  ·  Resource ${e.resource}u  ·  ${fmtTime(e.time)}  ·  Skor ${e.score}`,
+    e.won ? `Bonus fuel+hull tersisa: +${e.bonus}` : 'Fuel atau hull habis sebelum misi selesai.',
+  ], '↻  MAIN LAGI', btn);
+}
+
+// --- loop utama ---
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  const view = game.view;
+  view.w = canvas.width / window.devicePixelRatio;
+  view.h = canvas.height / window.devicePixelRatio;
+  ctx.setTransform(window.devicePixelRatio, 0, 0, window.devicePixelRatio, 0, 0);
+  const input = game.input;
+
+  if (game.screen === 'menu') {
+    if (consumePress(input, 'Enter') || consumePress(input, ' ') || game.clickAt) {
+      game.clickAt = null;
+      startMission();
+    }
+  } else if (game.screen === 'paused') {
+    if (consumePress(input, 'p') || consumePress(input, 'Escape')) game.screen = 'playing';
+  } else if (game.screen === 'end') {
+    if (consumePress(input, 'Enter') || game.clickAt) {
+      game.clickAt = null;
+      location.reload();
+    }
+  } else {
+    update(dt);
+    // Klik tombol menu tidak relevan di sini; klik sudah ditangani update().
+  }
+  // Klik tombol menu / akhir (deteksi posisi).
+  if (game.clickAt) {
+    const c = game.clickAt;
+    const btn = game.screen === 'menu' ? game.menuBtn : game.screen === 'end' ? game.endBtn : null;
+    if (btn && c.sx >= btn.x && c.sx <= btn.x + btn.w && c.sy >= btn.y && c.sy <= btn.y + btn.h) {
+      game.clickAt = null;
+      if (game.screen === 'menu') startMission();
+      else location.reload();
+    } else {
+      game.clickAt = null;
+    }
+  }
+
+  render(ctx, game, view, now / 1000);
+  if (game.screen === 'menu') drawMenu();
+  if (game.screen === 'paused') drawPaused();
+  if (game.screen === 'end') drawEnd();
+  endFrameInput(input);
   requestAnimationFrame(frame);
 }
 
-document.addEventListener('DOMContentLoaded', main);
+// API untuk bot playtest end-to-end (baca state, kirim input sungguhan).
+window.__arunika = {
+  version: '2.0.0',
+  game,
+  state() {
+    const g = game;
+    return {
+      screen: g.screen,
+      time: g.time,
+      score: g.score,
+      fuel: g.ship ? g.ship.fuel : 0,
+      hull: g.ship ? g.ship.hull : 0,
+      x: g.ship ? g.ship.x : 0,
+      y: g.ship ? g.ship.y : 0,
+      vx: g.ship ? g.ship.vx : 0,
+      vy: g.ship ? g.ship.vy : 0,
+      home: g.sector ? { x: g.sector.home.x, y: g.sector.home.y } : null,
+      sites: g.sector ? g.sector.sites.map((s) => ({
+        name: s.name, kind: s.kind, x: s.x, y: s.y, r: s.r,
+        known: !!s.known, mapped: !!s.mapped, mined: !!s.mined, res: s.res,
+      })) : [],
+      mapped: g.sector ? mappedCount() : 0,
+      storm: g.storm ? g.storm.phase : 'idle',
+      nearSite: g.nearSite ? g.nearSite.name : null,
+      mineProgress: g.mine.progress,
+      endInfo: g.endInfo,
+    };
+  },
+};
+
+// Boot: staging dulu (menu/play/end), lalu loop.
+if (SHOT === 'start' || SHOT === 'play' || SHOT === 'end') {
+  // Sector + ship harus ada sebelum staging menyentuhnya.
+  game.sector = generateSector(SEED);
+  game.ship = makeShip(game.sector.home);
+  game.storm = makeStorm(STORM_AT);
+  applyStaging();
+} else {
+  game.sector = generateSector(SEED);
+  game.ship = makeShip(game.sector.home);
+  game.storm = makeStorm(STORM_AT);
+  game.screen = 'menu';
+}
+requestAnimationFrame(frame);

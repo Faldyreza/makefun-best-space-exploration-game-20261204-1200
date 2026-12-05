@@ -1,17 +1,19 @@
-// ARUNIKA — server statis lokal untuk game/ (Node 22, standard library only).
-// Kenyamanan dev, bukan server internet: `node serve.ts` menyajikan game/
-// di http://localhost:8080. Menolak path di luar game/ dan hanya mengirim
-// MIME yang dibutuhkan game browser.
+// Server statis kecil untuk game/ (Node 22, standard library only).
+// `node serve.ts` menyajikan game/ di http://localhost:8080 untuk
+// playtest lokal. Bukan server untuk internet: hanya melayani file di
+// dalam game/, menolak path di luarnya.
 import { createReadStream, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { extname, join, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(fileURLToPath(new URL('./game', import.meta.url)));
-const portArg = process.argv.indexOf('--port');
-const port = portArg === -1 ? 8080 : Number(process.argv[portArg + 1]) || 8080;
+const args = process.argv.slice(2);
+const portIndex = args.indexOf('--port');
+const requested = portIndex === -1 ? 8080 : Number(args[portIndex + 1]);
+const port = Number.isInteger(requested) && requested > 0 && requested < 65536 ? requested : 8080;
 
-const MIME: Record<string, string> = {
+const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
   '.mjs': 'text/javascript; charset=utf-8',
@@ -20,16 +22,13 @@ const MIME: Record<string, string> = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
-  '.gif': 'image/gif',
-  '.webp': 'image/webp',
-  '.svg': 'image/svg+xml',
-  '.ico': 'image/x-icon',
 };
 
 createServer((request, response) => {
-  let pathname: string;
+  const url = new URL(request.url ?? '/', 'http://localhost');
+  let pathname;
   try {
-    pathname = decodeURIComponent(new URL(request.url ?? '/', 'http://localhost').pathname);
+    pathname = decodeURIComponent(url.pathname);
   } catch {
     response.writeHead(400).end('bad request');
     return;
@@ -40,7 +39,7 @@ createServer((request, response) => {
     response.writeHead(403).end('forbidden');
     return;
   }
-  let size: number;
+  let size;
   try {
     const stats = statSync(file);
     if (!stats.isFile()) throw new Error('not a file');
@@ -56,5 +55,5 @@ createServer((request, response) => {
   });
   createReadStream(file).pipe(response);
 }).listen(port, '127.0.0.1', () => {
-  console.log(`ARUNIKA game/ is on http://localhost:${port}`);
+  console.log(`game/ is on http://localhost:${port}`);
 });

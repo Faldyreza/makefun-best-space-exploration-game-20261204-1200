@@ -1,82 +1,64 @@
-// ARUNIKA — sumber daya: menambang deposit di situs, lalu menukar resource
-// di stasiun induk menjadi fuel atau perbaikan hull. Artefak Alien tidak
-// ditukar: langsung menambah skor (temuan langka).
-import { CONFIG } from './config.js';
+// ARUNIKA v2 — mining dan trade.
+// Mining: kapal harus diam di dekat situs, tahan E selama 3 detik.
+// Trade: di dekat stasiun induk, tekan E — semua resource ditukar jadi
+// fuel (He-3, Es), perbaikan hull (Titanium), atau skor (Artefak).
+import { CFG, TRADE } from './config.js';
 
-export function createCargo() {
-  return { helium3: 0, titanium: 0, ice: 0, artifact: 0 };
+export function makeCargo() {
+  return { he3: 0, ti: 0, es: 0, art: 0 };
 }
 
-export function totalCargo(cargo) {
-  return cargo.helium3 + cargo.titanium + cargo.ice + cargo.artifact;
+export function cargoTotal(cargo) {
+  return cargo.he3 + cargo.ti + cargo.es + cargo.art;
 }
 
-// Mulai menambang situs. Kapal harus diam (ship.mining dipegang main.js).
-// Mengembalikan true bila mining dimulai.
-export function startMining(ship, site) {
-  if (!site || site.deposit <= 0 || site.mined) return false;
-  if (site.id === 'home') return false;
-  ship.mining = { site, progress: 0 };
-  return true;
+export function resLabel(res) {
+  return { he3: 'Helium-3', ti: 'Titanium', es: 'Air Es', art: 'Artefak' }[res] || res;
 }
 
-// Majukan mining satu langkah. Bila selesai, deposit pindah ke cargo dan
-// situs ditandai sudah ditambang. Mengembalikan hasil panen atau null.
-export function stepMining(ship, cargo, dt) {
-  if (!ship.mining) return null;
-  const { site } = ship.mining;
-  // Kapal harus tetap dekat; kalau menjauh, mining batal.
-  const d = Math.hypot(ship.x - site.x, ship.y - site.y) - site.radius;
-  if (d > CONFIG.mineRange + 40) {
-    ship.mining = null;
-    return { cancelled: true, site };
+// Channel mining. Kembalikan 'done' | 'mining' | 'idle'.
+export function mineStep(game, dt) {
+  const ship = game.ship;
+  const site = game.nearSite;
+  if (!site || site.mined || site.res === null) return 'idle';
+  const d = Math.hypot(ship.x - site.x, ship.y - site.y);
+  const speed = Math.hypot(ship.vx, ship.vy);
+  const inRange = d <= site.r + CFG.mineRange;
+  const still = speed < 25;
+  if (!inRange || !still || !game.input.mine) {
+    game.mine.progress = 0;
+    return 'idle';
   }
-  ship.mining.progress += dt / CONFIG.mineSeconds;
-  if (ship.mining.progress >= 1) {
-    const amount = site.deposit;
-    cargo[site.resource] = (cargo[site.resource] || 0) + amount;
-    site.deposit = 0;
+  game.mine.progress += dt / CFG.mineTime;
+  if (game.mine.progress >= 1) {
+    game.mine.progress = 0;
     site.mined = true;
-    ship.mining = null;
-    return { done: true, site, amount };
+    const amt = site.amount;
+    if (site.res === 'he3') game.cargo.he3 += amt;
+    else if (site.res === 'ti') game.cargo.ti += amt;
+    else if (site.res === 'es') game.cargo.es += amt;
+    else if (site.res === 'art') game.cargo.art += amt;
+    game.addLog(`${site.name}: ditambang ${amt}u ${resLabel(site.res)}`);
+    game.audio.jingle();
+    game.score += amt * 10;
+    return 'done';
   }
-  return null;
+  return 'mining';
 }
 
-// Tukar resource di stasiun induk. Mengembalikan laporan penukaran
-// (fuel/hull yang didapat) atau null bila tidak ada yang bisa ditukar.
-export function tradeAtStation(ship, cargo) {
-  let fuelGained = 0;
-  let hullGained = 0;
-  let traded = false;
-
-  const he = cargo.helium3;
-  if (he > 0) {
-    fuelGained += he * CONFIG.tradeRates.helium3.fuel;
-    cargo.helium3 = 0;
-    traded = true;
-  }
-  const ice = cargo.ice;
-  if (ice > 0) {
-    fuelGained += ice * CONFIG.tradeRates.ice.fuel;
-    cargo.ice = 0;
-    traded = true;
-  }
-  const ti = cargo.titanium;
-  if (ti > 0) {
-    hullGained += ti * CONFIG.tradeRates.titanium.hull;
-    cargo.titanium = 0;
-    traded = true;
-  }
-  if (!traded) return null;
-
-  const fuelBefore = ship.fuel;
-  const hullBefore = ship.hull;
-  ship.fuel = Math.min(CONFIG.fuelMax, ship.fuel + fuelGained);
-  ship.hull = Math.min(CONFIG.hullMax, ship.hull + hullGained);
-  return {
-    fuelGained: +(ship.fuel - fuelBefore).toFixed(1),
-    hullGained: +(ship.hull - hullBefore).toFixed(1),
-    wasted: +(fuelGained - (ship.fuel - fuelBefore) + (hullGained - (ship.hull - hullBefore))).toFixed(1),
-  };
+// Tukar semua cargo di stasiun induk. Kembalikan ringkasan hasil trade.
+export function tradeAll(game) {
+  const c = game.cargo;
+  const ship = game.ship;
+  const gained = { fuel: 0, hull: 0, score: 0 };
+  gained.fuel += c.he3 * TRADE.he3Fuel + c.es * TRADE.iceFuel;
+  gained.hull += c.ti * TRADE.tiHull;
+  gained.score += c.art * TRADE.artScore;
+  const used = cargoTotal(c);
+  if (used === 0) return null;
+  ship.fuel = Math.min(CFG.fuelMax, ship.fuel + gained.fuel);
+  ship.hull = Math.min(CFG.hullMax, ship.hull + gained.hull);
+  game.score += gained.score;
+  game.cargo = makeCargo();
+  return gained;
 }
