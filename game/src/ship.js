@@ -32,7 +32,9 @@ export function stepShip(ship, input, sector, dt, t, events) {
       ship.vy *= k;
     }
   }
-  // Gravitasi planet: tarikan lemah dalam radius pengaruh 6x jari-jari.
+  // Gravitasi planet: tarikan LEMBUT dalam radius pengaruh 6x jari-jari
+  // (slingshot hemat fuel). Sengaja kecil supaya kapal bisa hover untuk
+  // mining di dekat permukaan tanpa tersedot dan menabrak planet.
   for (const s of sites) {
     if (s.kind === 'anomali' || s.kind === 'derelict') continue;
     const dx = s.x - ship.x;
@@ -40,7 +42,7 @@ export function stepShip(ship, input, sector, dt, t, events) {
     const d = Math.hypot(dx, dy);
     const inf = s.r * 6;
     if (d > s.r + 10 && d < inf) {
-      const pull = 26000 / (d * d) * 900;
+      const pull = 2400000 / (d * d);
       ship.vx += (dx / d) * pull * dt;
       ship.vy += (dy / d) * pull * dt;
     }
