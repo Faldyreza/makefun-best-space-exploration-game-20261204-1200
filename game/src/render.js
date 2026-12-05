@@ -290,15 +290,15 @@ function drawHud(ctx, game, view) {
   // Cargo (kiri bawah).
   const c = game.cargo;
   ctx.fillStyle = 'rgba(5,10,25,0.72)';
-  ctx.fillRect(12, h - 64, 300, 52);
+  ctx.fillRect(12, h - 64, 430, 52);
   ctx.strokeStyle = '#2b3a5e';
-  ctx.strokeRect(12, h - 64, 300, 52);
+  ctx.strokeRect(12, h - 64, 430, 52);
   ctx.fillStyle = '#e8ecff';
   ctx.font = '600 13px monospace';
   ctx.fillText(`He-3 ${c.he3}u   Ti ${c.ti}u   Es ${c.es}u   Artefak ${c.art}`, 22, h - 34);
   ctx.fillStyle = '#8ea2c8';
   ctx.font = '11px monospace';
-  ctx.fillText('E: tambang / trade di stasiun   Q: scan   Spasi: rem   M: peta   P: jeda', 22, h - 18);
+  ctx.fillText('E: tambang/trade · Q: scan · Spasi: rem · M: peta · P: jeda', 22, h - 18);
   // Progress mining.
   if (game.mine.progress > 0) {
     const bw = 220;

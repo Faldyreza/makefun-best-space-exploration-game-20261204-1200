@@ -8,7 +8,7 @@
 // HANYA mengosongkan ISI /output — folder /output itu sendiri TIDAK PERNAH
 // dihapus, supaya grader selalu menemukan foldernya setelah tiap run.
 
-import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-game.ts';
@@ -38,8 +38,21 @@ const caps: DossierCaps = {
 try {
   writeFileSync(join(out, 'dossier.json'), buildDossier(out, caps));
   console.log(`ARUNIKA: wrote ${join(out, 'dossier.json')}`);
+  reportOutput(out);
 } catch (err) {
   if (!(err instanceof DossierError)) throw err;
   console.error(`main.ts: no dossier.json written: ${err.message}`);
   process.exitCode = 1;
+}
+
+// Laporan ringkas isi /output: ukuran dossier + inventaris screenshot.
+// Membantu verifikasi manual bahwa yang disalin grader memang lengkap.
+function reportOutput(outDir: string): void {
+  const dossier = readFileSync(join(outDir, 'dossier.json'));
+  const shotsDir = join(outDir, 'screenshots');
+  const shots = existsSync(shotsDir)
+    ? readdirSync(shotsDir).filter((f) => /\.(jpe?g|png|webp)$/i.test(f))
+    : [];
+  const shotBytes = shots.map((f) => `${f}=${statSync(join(shotsDir, f)).size}B`).join(' ');
+  console.log(`ARUNIKA: dossier ${dossier.byteLength}B, screenshots ${shots.length} (${shotBytes || 'none'})`);
 }
