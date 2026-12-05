@@ -60,6 +60,9 @@ const game = {
 };
 attachAudio(game);
 attachInput(game, canvas);
+// Method log untuk modul lain (resources.js): membaca game.log saat
+// dipanggil, jadi tetap benar setelah newMission() mengganti log.
+game.addLog = (text) => addLog(game.log, game.time, text);
 
 function newMission() {
   game.sector = generateSector(SEED);
