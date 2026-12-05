@@ -298,7 +298,7 @@ function drawHud(ctx, game, view) {
   ctx.fillText(`He-3 ${c.he3}u   Ti ${c.ti}u   Es ${c.es}u   Artefak ${c.art}`, 22, h - 34);
   ctx.fillStyle = '#8ea2c8';
   ctx.font = '11px monospace';
-  ctx.fillText('E: tambang / trade di stasiun   Q: scan   M: peta   P: jeda', 22, h - 18);
+  ctx.fillText('E: tambang / trade di stasiun   Q: scan   Spasi: rem   M: peta   P: jeda', 22, h - 18);
   // Progress mining.
   if (game.mine.progress > 0) {
     const bw = 220;

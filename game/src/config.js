@@ -13,7 +13,7 @@ export const CFG = {
   scanCost: 0.3,       // fuel sekali scan biasa
   deepScanCost: 0.8,   // fuel sekali deep scan
   scanRadius: 950,     // jangkauan scan biasa (unit)
-  deepScanRadius: 1700,// jangkauan deep scan (unit)
+  deepScanRadius: 2200,// jangkauan deep scan (unit)
   mineTime: 3.0,       // detik channel mining sampai selesai
   mineRange: 70,       // jarak ekstra dari permukaan planet untuk mining
   mapRange: 140,       // jarak orbit supaya situs terhitung "dipetakan"

@@ -5,6 +5,7 @@
 // pertama, default 70 dtk). window.__arunika mengekspos state untuk bot
 // playtest end-to-end (baca state, kirim input keyboard sungguhan).
 import { CFG } from './config.js';
+import { hashSeed } from './random.js';
 import { generateSector } from './universe.js';
 import { makeShip, stepShip } from './ship.js';
 import { makeScan, doScan, updateScan, nearestKnownUnmapped, nearestUnknownBearing } from './scan.js';
@@ -37,6 +38,7 @@ const game = {
   time: 0,
   score: 0,
   sector: null,
+  stars: null,
   ship: null,
   cargo: makeCargo(),
   log: makeLog(),
@@ -61,6 +63,7 @@ attachInput(game, canvas);
 
 function newMission() {
   game.sector = generateSector(SEED);
+  game.stars = makeStars(hashSeed(SEED));
   game.ship = makeShip(game.sector.home);
   game.cargo = makeCargo();
   game.log = makeLog();
@@ -146,7 +149,9 @@ function endMission(won, staged) {
   const ship = game.ship;
   const res = game.cargo.he3 + game.cargo.ti + game.cargo.es + game.cargo.art;
   let bonus = 0;
-  if (won) {
+  if (won && !staged) {
+    // Bonus hanya untuk kemenangan sungguhan; staging akhir memakai
+    // skor yang sudah ditetapkan di applyStaging (tidak ditambah lagi).
     bonus = Math.round(ship.fuel) * 20 + Math.round(ship.hull) * 10;
     game.score += bonus;
   }
@@ -191,7 +196,8 @@ function update(dt) {
   }
   // Scan: Q (Shift+Q = deep) atau klik kanan.
   if (consumePress(input, 'q') || game.queueScan) {
-    const deep = input.keys.has('Shift') || game.queueScan === 'deep';
+    const deep = input.qDeep || game.queueScan === 'deep';
+    input.qDeep = false;
     game.queueScan = null;
     const r = doScan(game, deep);
     if (r.ok && r.found.length > 0) {
@@ -358,7 +364,7 @@ function drawMenu() {
   game.menuBtn = btn;
   drawCenterPanel('ARUNIKA', [
     'Ekspedisi antariksa — petakan sektor bintang tak dikenal.',
-    'Terbang dengan WASD (S = rem), Q scan, E tambang/trade, M peta.',
+    'Terbang dengan WASD, Spasi = rem, Q scan, E tambang/trade, M peta.',
     'Petakan 8 situs lalu kembali ke Stasiun Induk sebelum fuel habis.',
     'Waspada badai matahari dan sabuk asteroid.',
   ], '▶  MULAI MISI', btn);
@@ -378,7 +384,7 @@ function drawEnd() {
   drawCenterPanel(title, [
     sub,
     `Situs ${e.sites}/8  ·  Resource ${e.resource}u  ·  ${fmtTime(e.time)}  ·  Skor ${e.score}`,
-    e.won ? `Bonus fuel+hull tersisa: +${e.bonus}` : 'Fuel atau hull habis sebelum misi selesai.',
+    e.won ? (e.bonus ? `Bonus fuel+hull tersisa: +${e.bonus}` : 'Skor akhir sudah termasuk semua bonus.') : 'Fuel atau hull habis sebelum misi selesai.',
   ], '↻  MAIN LAGI', btn);
 }
 
@@ -452,6 +458,8 @@ window.__arunika = {
         known: !!s.known, mapped: !!s.mapped, mined: !!s.mined, res: s.res,
       })) : [],
       mapped: g.sector ? mappedCount() : 0,
+      cargo: g.cargo ? { ...g.cargo } : null,
+      bearing: (() => { const b = nearestUnknownBearing(g); return b ? { angle: b.angle, dist: b.dist } : null; })(),
       storm: g.storm ? g.storm.phase : 'idle',
       nearSite: g.nearSite ? g.nearSite.name : null,
       mineProgress: g.mine.progress,
@@ -464,11 +472,13 @@ window.__arunika = {
 if (SHOT === 'start' || SHOT === 'play' || SHOT === 'end') {
   // Sector + ship harus ada sebelum staging menyentuhnya.
   game.sector = generateSector(SEED);
+  game.stars = makeStars(hashSeed(SEED));
   game.ship = makeShip(game.sector.home);
   game.storm = makeStorm(STORM_AT);
   applyStaging();
 } else {
   game.sector = generateSector(SEED);
+  game.stars = makeStars(hashSeed(SEED));
   game.ship = makeShip(game.sector.home);
   game.storm = makeStorm(STORM_AT);
   game.screen = 'menu';

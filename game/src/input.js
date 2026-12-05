@@ -1,12 +1,13 @@
 // ARUNIKA v2 — input keyboard + mouse.
-// W/A/D thrust, S / panah bawah = rem, Q = scan (Shift+Q = deep scan),
-// E = mining / trade, M = peta penuh, P = jeda. Klik kiri = nav target,
-// klik kanan = scan di posisi kapal.
+// WASD / panah: thrust 4 arah. Spasi / Shift: rem. Q = scan (Shift+Q =
+// deep scan), E = mining / trade, M = peta penuh, P = jeda. Klik kiri =
+// nav target, klik kanan = scan di posisi kapal.
 export function makeInput() {
   return {
     keys: new Set(),
     tx: 0, ty: 0, brake: false, mine: false,
     pressed: new Set(), // tombol yang baru ditekan frame ini
+    qDeep: false, // Shift sedang ditahan saat Q ditekan (deep scan)
   };
 }
 
@@ -17,6 +18,9 @@ export function attachInput(game, canvas) {
     const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
     if (!input.keys.has(k)) input.pressed.add(k);
     input.keys.add(k);
+    // Rekam Shift-ditekan-pada-saat-Q-ditekan: keyup Shift bisa terjadi
+    // sebelum frame berikutnya, jadi status ini harus dicatat di keydown.
+    if (k === 'q') input.qDeep = input.keys.has('Shift');
   };
   const onUp = (e) => {
     const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
@@ -38,17 +42,18 @@ export function attachInput(game, canvas) {
 }
 
 // Hitung arah thrust dari tombol yang ditahan (tiap frame).
+// WASD / panah = thrust 4 arah; Spasi atau Shift = rem.
 export function pollInput(input) {
   const k = input.keys;
   let tx = 0;
   let ty = 0;
   if (k.has('w') || k.has('ArrowUp')) ty -= 1;
+  if (k.has('s') || k.has('ArrowDown')) ty += 1;
   if (k.has('a') || k.has('ArrowLeft')) tx -= 1;
   if (k.has('d') || k.has('ArrowRight')) tx += 1;
-  // S / panah bawah = rem (bukan thrust ke bawah).
   input.tx = tx;
   input.ty = ty;
-  input.brake = k.has('s') || k.has('ArrowDown');
+  input.brake = k.has(' ') || k.has('Shift');
   input.mine = k.has('e');
 }
 
