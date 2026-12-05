@@ -456,6 +456,7 @@ window.__arunika = {
       vx: g.ship ? g.ship.vx : 0,
       vy: g.ship ? g.ship.vy : 0,
       home: g.sector ? { x: g.sector.home.x, y: g.sector.home.y } : null,
+      star: g.sector ? { x: g.sector.star.x, y: g.sector.star.y, r: g.sector.star.r, heatR: g.sector.star.heatR } : null,
       sites: g.sector ? g.sector.sites.map((s) => ({
         name: s.name, kind: s.kind, x: s.x, y: s.y, r: s.r,
         known: !!s.known, mapped: !!s.mapped, mined: !!s.mined, res: s.res,
